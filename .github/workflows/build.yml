@@ -77,9 +77,6 @@ jobs:
     needs: build
     if: github.event_name == 'push'
     runs-on: self-hosted
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -96,10 +93,14 @@ jobs:
 
       - name: Set release version from tag
         if: github.ref_type == 'tag'
-        run: mvn -B versions:set -DnewVersion="${GITHUB_REF_NAME#v}" -DgenerateBackupPoms=false
+        shell: powershell
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart('v')
+          mvn -B versions:set "-DnewVersion=$version" "-DgenerateBackupPoms=false"
 
       - name: Deploy to Nexus
-        run: mvn -B -s "${{ github.workspace }}/settings.xml" deploy -DskipTests
+        shell: powershell
+        run: mvn -B -s "${{ github.workspace }}\settings.xml" deploy "-DskipTests"
         env:
           NEXUS_USERNAME: ${{ secrets.NEXUS_USER }}
           NEXUS_PASSWORD: ${{ secrets.NEXUS_PASS }}
