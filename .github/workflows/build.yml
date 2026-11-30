@@ -102,8 +102,8 @@ jobs:
         shell: powershell
         run: mvn -B -s "${{ github.workspace }}\settings.xml" deploy "-DskipTests"
         env:
-          NEXUS_USERNAME: ${{ secrets.NEXUS_USER }}
-          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASS }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASS: ${{ secrets.NEXUS_PASS }}
 
   # GitHub Release
   release:
