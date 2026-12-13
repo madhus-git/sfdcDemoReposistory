@@ -7,19 +7,35 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      simulate_failure:
+        description: 'Force the build job to fail on purpose (to test failure() / always() handling)'
+        type: boolean
+        default: false
+      demo_permissions:
+        description: 'Run the GITHUB_TOKEN scope demo job'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# SECURITY (5): the default GITHUB_TOKEN is read-only for every job.
+# A job that needs more declares it itself with its own `permissions:` block.
+# Any scope not listed in a job-level block is set to "none" for that job.
 permissions:
   contents: read
 
 jobs:
+  # ------------------------------------------------------------------
   # Build and test
+  # ------------------------------------------------------------------
   build:
     name: Build and test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read            # only needed to check out the code
     steps:
       - uses: actions/checkout@v4
 
@@ -33,6 +49,27 @@ jobs:
       - name: Build and test
         run: mvn -B verify
 
+      # CONDITIONAL EXECUTION (2/3): demo switch so you can test the failure paths.
+      # Run the workflow manually and tick "simulate_failure".
+      - name: Simulate failure (demo only)
+        if: github.event_name == 'workflow_dispatch' && inputs.simulate_failure
+        run: |
+          echo "::warning::simulate_failure is on, failing on purpose"
+          exit 1
+
+      # failure(): runs only when a previous step in this job failed.
+      - name: Show failure details
+        if: failure()
+        run: |
+          echo "::error title=Build failed::A previous step failed, see the details below"
+          cat target/surefire-reports/*.txt 2>/dev/null || echo "No surefire reports found"
+
+      # cancelled(): runs only when the run was cancelled from the Actions tab.
+      - name: Report cancellation
+        if: cancelled()
+        run: echo "::warning::The run was cancelled before it finished"
+
+      # always(): runs whatever happened before, even on failure or cancel.
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -41,29 +78,41 @@ jobs:
           path: target/surefire-reports/
           if-no-files-found: ignore
 
+      # success(): the default for steps. Written out so the intent is explicit.
       - name: Upload JAR
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: app-jar
           path: target/*.jar
 
       - name: Generate web page
+        if: success()
         run: java -cp target/classes com.example.HtmlGenerator site
 
       - name: Upload site for Pages
+        if: success()
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
+      # job.status holds success, failure or cancelled for the job so far.
+      - name: Write build status to the run summary
+        if: always()
+        run: |
+          echo "Build job status: **${{ job.status }}**" >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------------
   # GitHub Pages
+  # ------------------------------------------------------------------
   deploy-pages:
     name: Deploy to GitHub Pages
     needs: build
     if: github.event_name == 'push' && github.ref_type == 'branch'
     runs-on: ubuntu-latest
     permissions:
-      pages: write
-      id-token: write
+      pages: write              # publish the site
+      id-token: write           # OIDC token that deploy-pages uses to verify the source
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -71,12 +120,21 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@v4
 
+  # ------------------------------------------------------------------
   # Local Nexus
+  # ENVIRONMENTS (1): branch pushes deploy to "staging", tags to "production".
+  # Protection rules (required reviewers, wait timer, allowed branches/tags)
+  # are set in Settings > Environments, not in this file.
+  # ------------------------------------------------------------------
   deploy-nexus:
     name: Publish to local Nexus
     needs: build
     if: github.event_name == 'push'
     runs-on: self-hosted
+    permissions:
+      contents: read
+    environment:
+      name: ${{ github.ref_type == 'tag' && 'production' || 'staging' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -105,14 +163,20 @@ jobs:
           NEXUS_USER: ${{ secrets.NEXUS_USER }}
           NEXUS_PASS: ${{ secrets.NEXUS_PASS }}
 
+  # ------------------------------------------------------------------
   # GitHub Release
+  # Uses the "production" environment, so required reviewers must approve
+  # before the release is created.
+  # ------------------------------------------------------------------
   release:
     name: Publish GitHub Release
     needs: build
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write           # create the release and upload the JAR
+    environment:
+      name: production
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -124,3 +188,79 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: gh release create "${{ github.ref_name }}" dist/*.jar --generate-notes
+
+  # ------------------------------------------------------------------
+  # CONDITIONAL EXECUTION (2/3), job level
+  # ------------------------------------------------------------------
+
+  # always(): runs even when needed jobs failed or were skipped.
+  # Without it, a failed dependency makes this job skip.
+  summary:
+    name: Run summary
+    needs: [build, deploy-pages, deploy-nexus, release]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}             # needs no token scopes at all
+    steps:
+      - name: Write job results
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          {
+            echo "### Pipeline results"
+            echo ""
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            echo "$NEEDS_JSON" | jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # failure(): runs only when at least one needed job failed.
+  on-failure:
+    name: Failure handler
+    needs: [build, deploy-pages, deploy-nexus, release]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: List failed jobs
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          failed=$(echo "$NEEDS_JSON" | jq -r 'to_entries[] | select(.value.result == "failure") | .key' | paste -sd, -)
+          echo "::error title=Pipeline failed::Failed job(s): $failed"
+          echo "### :x: Pipeline failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "Failed job(s): \`$failed\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------------
+  # SECURITY (5): proves that GITHUB_TOKEN scopes are enforced.
+  # Manual run only: tick "demo_permissions".
+  # The job has contents: read, so reading works and writing an issue is refused.
+  # To see it succeed, add "issues: write" to this job's permissions and re-run.
+  # ------------------------------------------------------------------
+  token-permissions-demo:
+    name: GITHUB_TOKEN scope demo
+    if: github.event_name == 'workflow_dispatch' && inputs.demo_permissions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Read repository contents (allowed by contents read)
+        run: |
+          count=$(gh api "repos/$GITHUB_REPOSITORY/contents" --jq 'length')
+          echo "Allowed: read $count top-level entries"
+
+      - name: Try to create an issue (needs issues write, must be refused)
+        run: |
+          set +e
+          out=$(gh api -X POST "repos/$GITHUB_REPOSITORY/issues" -f title="should-not-exist" 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          if [ "$code" -ne 0 ] && echo "$out" | grep -q "Resource not accessible by integration"; then
+            echo "Blocked as expected: this token has no issues scope"
+          else
+            echo "::error::The write was not blocked. The token has more permissions than intended"
+            exit 1
+          fi

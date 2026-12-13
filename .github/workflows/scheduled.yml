@@ -1,0 +1,91 @@
+name: Scheduled checks
+
+# ADVANCED TRIGGERS (4): cron schedules.
+# - Times are UTC. Scheduled runs can start a few minutes late.
+# - GitHub runs a schedule ONLY from the workflow file on the DEFAULT branch (main).
+#   Your Java code lives on gh-java, so this file must be copied to main,
+#   and each job below checks out gh-java explicitly.
+# - Format: minute hour day-of-month month day-of-week (1-5 = Monday to Friday)
+on:
+  schedule:
+    - cron: '30 2 * * 1-5'      # nightly build and test, Monday to Friday 02:30 UTC
+    - cron: '0 6 * * 1'         # weekly dependency report, Monday 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to check out when run manually'
+        type: string
+        default: gh-java
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-build:
+    name: Nightly build and test
+    # A manual run executes both jobs. A scheduled run picks the job by its cron string.
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 2 * * 1-5'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || 'gh-java' }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build and test
+        run: mvn -B verify
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-test-reports
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+
+  dependency-report:
+    name: Weekly dependency report
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 6 * * 1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || 'gh-java' }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Check for newer dependencies and plugins
+        run: |
+          mvn -B versions:display-dependency-updates versions:display-plugin-updates | tee updates.txt
+          {
+            echo "### Dependency and plugin updates"
+            echo '```'
+            grep -E "\->|No dependencies|No plugin" updates.txt || echo "Nothing to report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  notify-failure:
+    name: Scheduled failure alert
+    needs: [nightly-build, dependency-report]
+    if: failure()               # only when a scheduled job failed
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: |
+          echo "::error title=Scheduled run failed::Trigger: ${{ github.event_name }} ${{ github.event.schedule }}"
+          echo "### :x: Scheduled run failed" >> "$GITHUB_STEP_SUMMARY"
